@@ -1,0 +1,663 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>AI 泡泡消除 Pro</title>
+    <!-- 引入 Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- 引入 React 與 ReactDOM -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <!-- 引入 Babel 讓瀏覽器支援 JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <!-- 關鍵修復：設定 Babel 強制使用 Classic Runtime，解決環境衝突 -->
+    <script>
+        Babel.registerPreset("react-classic", {
+            presets: [
+                [Babel.availablePresets.react, { runtime: "classic" }]
+            ]
+        });
+    </script>
+    <style>
+        body { margin: 0; background-color: #020617; touch-action: none; overflow: hidden; }
+        /* 隱藏卷軸 */
+        .scrollbar-hide::-webkit-scrollbar { display: none; }
+        .scrollbar-hide { -ms-overflow-style: none; scrollbar-width: none; }
+        /* 進場動畫 */
+        @keyframes zoomIn {
+            from { opacity: 0; transform: scale(0.95); }
+            to { opacity: 1; transform: scale(1); }
+        }
+        .animate-zoom-in { animation: zoomIn 0.2s ease-out forwards; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <!-- 套用我們自訂的 react-classic preset，且移除了造成錯誤的 pragma 註解 -->
+    <script type="text/babel" data-presets="react-classic">
+        const { useState, useEffect, useRef, useCallback } = React;
+
+        // --- SVG 圖示組件 ---
+        const Icon = ({ path, size = 24, className = "", fill = "none" }) => (
+            <svg width={size} height={size} className={className} viewBox="0 0 24 24" fill={fill} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" dangerouslySetInnerHTML={{ __html: path }} />
+        );
+        const Clock = (p) => <Icon {...p} path='<circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline>' />;
+        const Zap = (p) => <Icon {...p} path='<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>' />;
+        const RotateCcw = (p) => <Icon {...p} path='<polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path>' />;
+        const MousePointer2 = (p) => <Icon {...p} path='<path d="M11.414 14.607a2 2 0 0 1-1.077-1.39l-2.025-9.117a1 1 0 0 1 1.25-1.183l9.083 2.595a1 1 0 0 1 .15 1.848l-4.148 2.057a2 2 0 0 0-1.01 1.054l-2.224 4.135a1 1 0 0 1-1.843-.105z"></path>' />;
+        const Pause = (p) => <Icon {...p} path='<rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect>' />;
+        const Play = (p) => <Icon {...p} path='<polygon points="5 3 19 12 5 21 5 3"></polygon>' />;
+        const Square = (p) => <Icon {...p} path='<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>' />;
+        const HelpCircle = (p) => <Icon {...p} path='<circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><line x1="12" y1="17" x2="12.01" y2="17"></line>' />;
+        const ArrowUp = (p) => <Icon {...p} path='<line x1="12" y1="19" x2="12" y2="5"></line><polyline points="5 12 12 5 19 12"></polyline>' />;
+        const X = (p) => <Icon {...p} path='<line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line>' />;
+
+        // --- 常數配置 ---
+        const BUBBLE_COLORS = ['#FF4D4D', '#FFD700', '#4CAF50', '#2196F3', '#9C27B0'];
+        const ROWS = 15; 
+        const COLS = 10;
+        const WIN_SCORE_PER_LEVEL = 500;
+        const APP_VERSION = "0.1.5"; // 徹底解決 Babel 編譯衝突問題
+
+        const App = () => {
+            const [gameState, setGameState] = useState('START'); 
+            const [isPaused, setIsPaused] = useState(false);
+            const [showRules, setShowRules] = useState(false); 
+            const [score, setScore] = useState(0);
+            const [level, setLevel] = useState(1);
+            const [time, setTime] = useState(0);
+            const [highScore, setHighScore] = useState(0);
+
+            const canvasRef = useRef(null);
+            const canvasWrapperRef = useRef(null);
+            const requestRef = useRef();
+            const mousePos = useRef({ x: 0, y: 0 });
+            
+            const gameData = useRef({
+                bubbles: [], 
+                launcherBubble: null,
+                nextBubble: null,
+                activeBubble: null, 
+                bubbleRadius: 0,
+                addLayerTimer: 0,
+                addLayerInterval: 25000, 
+                launcherPos: { x: 0, y: 0 },
+                gridOffset: 0, 
+            });
+
+            const createBubble = (color = null) => ({
+                color: color || BUBBLE_COLORS[Math.floor(Math.random() * BUBBLE_COLORS.length)],
+            });
+
+            const getGridPosition = (row, col) => {
+                const radius = gameData.current.bubbleRadius;
+                const isOdd = (row + gameData.current.gridOffset) % 2 !== 0;
+                const x = col * radius * 2 + radius + (isOdd ? radius : 0);
+                const y = row * radius * 1.75 + radius;
+                return { x, y: y + radius }; 
+            };
+
+            const initGrid = useCallback(() => {
+                const initialRows = 5;
+                const grid = [];
+                for (let r = 0; r < ROWS; r++) {
+                    grid[r] = new Array(COLS).fill(null);
+                    if (r < initialRows) {
+                        for (let c = 0; c < COLS; c++) {
+                            grid[r][c] = createBubble();
+                        }
+                    }
+                }
+                gameData.current.bubbles = grid;
+            }, []);
+
+            const handleStart = () => {
+                setScore(0);
+                setLevel(1);
+                setTime(0);
+                setIsPaused(false);
+                setShowRules(false);
+                gameData.current.gridOffset = 0;
+                initGrid();
+                gameData.current.launcherBubble = createBubble();
+                gameData.current.nextBubble = createBubble();
+                gameData.current.addLayerTimer = 0;
+                setGameState('PLAYING');
+            };
+
+            const handleEndGame = () => setGameState('GAMEOVER');
+
+            const handleOpenRules = () => {
+                if (gameState === 'PLAYING') setIsPaused(true);
+                setShowRules(true);
+            };
+
+            const addRow = () => {
+                const grid = gameData.current.bubbles;
+                if (grid[ROWS - 2] && grid[ROWS - 2].some(b => b !== null)) {
+                    setGameState('GAMEOVER');
+                    return;
+                }
+                gameData.current.gridOffset = (gameData.current.gridOffset + 1) % 2;
+                
+                const newRow = new Array(COLS).fill(0).map(() => createBubble());
+                grid.unshift(newRow);
+                grid.pop();
+                gameData.current.bubbles = [...grid];
+            };
+
+            const drawBubble = (ctx, x, y, radius, color, isLauncher = false, glow = false) => {
+                if (!radius || radius <= 1) return;
+                ctx.save();
+                if (glow) {
+                    ctx.shadowBlur = 15;
+                    ctx.shadowColor = color;
+                }
+                ctx.beginPath();
+                const drawRadius = Math.max(0.1, radius - 0.5);
+                ctx.arc(x, y, drawRadius, 0, Math.PI * 2);
+                ctx.fillStyle = color;
+                ctx.fill();
+
+                const gradient = ctx.createRadialGradient(x - radius * 0.35, y - radius * 0.35, radius * 0.1, x, y, radius);
+                gradient.addColorStop(0, 'rgba(255, 255, 255, 0.9)');
+                gradient.addColorStop(0.2, color);
+                gradient.addColorStop(0.8, color);
+                gradient.addColorStop(1, 'rgba(0, 0, 0, 0.5)');
+                
+                ctx.fillStyle = gradient;
+                ctx.fill();
+                
+                ctx.beginPath();
+                ctx.arc(x - radius * 0.4, y - radius * 0.4, radius * 0.25, 0, Math.PI * 2);
+                ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+                ctx.fill();
+
+                ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
+                ctx.lineWidth = 0.5;
+                ctx.stroke();
+                ctx.restore();
+            };
+
+            const drawDragon = (ctx, x, y, size) => {
+                if (!size || size <= 1) return;
+                ctx.save();
+                ctx.translate(x, y);
+
+                ctx.fillStyle = '#ef4444';
+                ctx.beginPath(); ctx.ellipse(-size*0.5, size*0.9, size*0.4, size*0.2, 0, 0, Math.PI*2); ctx.fill();
+                ctx.beginPath(); ctx.ellipse(size*0.5, size*0.9, size*0.4, size*0.2, 0, 0, Math.PI*2); ctx.fill();
+
+                ctx.fillStyle = '#4ade80';
+                ctx.beginPath(); ctx.moveTo(size*0.5, size*0.5); ctx.lineTo(size*1.2, size*0.8); ctx.lineTo(size*0.5, size*0.9); ctx.fill();
+
+                ctx.fillStyle = '#4ade80';
+                ctx.beginPath(); ctx.arc(0, size*0.4, size*0.8, 0, Math.PI * 2); ctx.fill();
+
+                ctx.fillStyle = '#fef08a';
+                ctx.beginPath(); ctx.arc(0, size*0.5, size*0.55, 0, Math.PI * 2); ctx.fill();
+
+                ctx.fillStyle = '#4ade80';
+                ctx.beginPath(); ctx.ellipse(-size*0.6, -size*0.1, size*0.2, size*0.35, -Math.PI/4, 0, Math.PI*2); ctx.fill();
+                ctx.beginPath(); ctx.ellipse(size*0.6, -size*0.1, size*0.2, size*0.35, Math.PI/4, 0, Math.PI*2); ctx.fill();
+
+                ctx.fillStyle = '#4ade80';
+                ctx.beginPath(); ctx.ellipse(0, -size*0.3, size*0.9, size*0.8, 0, 0, Math.PI*2); ctx.fill();
+
+                ctx.fillStyle = '#ffffff';
+                ctx.beginPath(); ctx.ellipse(-size*0.35, -size*0.45, size*0.25, size*0.35, 0, 0, Math.PI*2); ctx.fill();
+                ctx.beginPath(); ctx.ellipse(size*0.35, -size*0.45, size*0.25, size*0.35, 0, 0, Math.PI*2); ctx.fill();
+
+                ctx.fillStyle = '#000000';
+                ctx.beginPath(); ctx.ellipse(-size*0.25, -size*0.45, size*0.12, size*0.2, 0, 0, Math.PI*2); ctx.fill();
+                ctx.beginPath(); ctx.ellipse(size*0.25, -size*0.45, size*0.12, size*0.2, 0, 0, Math.PI*2); ctx.fill();
+
+                ctx.fillStyle = '#ffffff';
+                ctx.beginPath(); ctx.arc(-size*0.3, -size*0.55, size*0.05, 0, Math.PI*2); ctx.fill();
+                ctx.beginPath(); ctx.arc(size*0.2, -size*0.55, size*0.05, 0, Math.PI*2); ctx.fill();
+
+                ctx.fillStyle = '#7f1d1d';
+                ctx.beginPath(); ctx.ellipse(0, -size*0.85, size*0.25, size*0.15, 0, 0, Math.PI*2); ctx.fill();
+
+                ctx.fillStyle = 'rgba(239, 68, 68, 0.4)';
+                ctx.beginPath(); ctx.ellipse(-size*0.6, -size*0.25, size*0.15, size*0.1, 0, 0, Math.PI*2); ctx.fill();
+                ctx.beginPath(); ctx.ellipse(size*0.6, -size*0.25, size*0.15, size*0.1, 0, 0, Math.PI*2); ctx.fill();
+
+                ctx.restore();
+            };
+
+            const render = () => {
+                const canvas = canvasRef.current;
+                if (!canvas) return;
+                const ctx = canvas.getContext('2d');
+                const dpr = window.devicePixelRatio || 1;
+                
+                const logicalWidth = canvas.width / dpr;
+                const logicalHeight = canvas.height / dpr;
+                ctx.clearRect(0, 0, logicalWidth, logicalHeight);
+
+                const radius = gameData.current.bubbleRadius;
+                if (!radius || radius <= 0) return; 
+                
+                const launcherX = logicalWidth / 2;
+                const launcherY = logicalHeight - radius * 3.5; 
+                gameData.current.launcherPos = { x: launcherX, y: launcherY };
+
+                const safeZoneHeight = logicalHeight - (launcherY - radius * 1.5);
+                ctx.fillStyle = 'rgba(2, 6, 23, 0.85)'; 
+                ctx.fillRect(0, launcherY - radius * 1.5, logicalWidth, safeZoneHeight);
+                
+                drawDragon(ctx, launcherX, launcherY + radius * 1.6, radius * 1.4);
+
+                gameData.current.bubbles.forEach((row, r) => {
+                    row.forEach((bubble, c) => {
+                        if (bubble) {
+                            const { x, y } = getGridPosition(r, c);
+                            drawBubble(ctx, x, y, radius, bubble.color);
+                        }
+                    });
+                });
+
+                if (gameState === 'PLAYING' && !isPaused && !showRules && !gameData.current.activeBubble) {
+                    const angle = Math.atan2(mousePos.current.y - launcherY, mousePos.current.x - launcherX);
+                    if (angle < -0.1 || angle > Math.PI + 0.1) {
+                        ctx.save();
+                        ctx.beginPath();
+                        ctx.setLineDash([4, 8]);
+                        ctx.moveTo(launcherX, launcherY);
+                        const aimLength = Math.min(logicalHeight * 0.4, 250); 
+                        ctx.lineTo(launcherX + Math.cos(angle) * aimLength, launcherY + Math.sin(angle) * aimLength);
+                        ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
+                        ctx.lineWidth = 2;
+                        ctx.stroke();
+                        ctx.restore();
+                    }
+                }
+
+                if (gameData.current.launcherBubble && !gameData.current.activeBubble) {
+                    drawBubble(ctx, launcherX, launcherY, radius, gameData.current.launcherBubble.color, true, true);
+                }
+                
+                if (gameData.current.nextBubble) {
+                    const previewX = launcherX + radius * 4.5; 
+                    const previewY = launcherY + radius * 1.5; 
+                    ctx.beginPath();
+                    ctx.arc(previewX, previewY, radius, 0, Math.PI * 2);
+                    ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
+                    ctx.fill();
+                    drawBubble(ctx, previewX, previewY, radius * 0.7, gameData.current.nextBubble.color);
+                    ctx.fillStyle = '#94a3b8';
+                    ctx.font = 'bold 10px sans-serif';
+                    ctx.textAlign = 'center';
+                    ctx.fillText('NEXT', previewX, previewY + radius * 1.5);
+                }
+
+                const active = gameData.current.activeBubble;
+                if (active) {
+                    drawBubble(ctx, active.x, active.y, active.radius, active.color, true, true);
+                }
+
+                const deadLineY = (ROWS - 2) * radius * 1.75 + radius; 
+                ctx.beginPath();
+                ctx.moveTo(0, deadLineY);
+                ctx.lineTo(logicalWidth, deadLineY);
+                ctx.strokeStyle = 'rgba(239, 68, 68, 0.8)';
+                ctx.setLineDash([10, 5]);
+                ctx.lineWidth = 2;
+                ctx.stroke();
+                ctx.setLineDash([]);
+            };
+
+            const update = (dt) => {
+                if (gameState !== 'PLAYING' || isPaused || showRules) return;
+
+                const active = gameData.current.activeBubble;
+                if (active) {
+                    active.x += active.vx * dt * 0.95;
+                    active.y += active.vy * dt * 0.95;
+                    
+                    const dpr = window.devicePixelRatio || 1;
+                    const logicalWidth = canvasRef.current.width / dpr;
+
+                    if (active.x - active.radius < 0 || active.x + active.radius > logicalWidth) {
+                        active.vx *= -1;
+                        active.x = active.x < active.radius ? active.radius : logicalWidth - active.radius;
+                    }
+                    let collided = false;
+                    if (active.y - active.radius < gameData.current.bubbleRadius) { 
+                        collided = true;
+                    } else {
+                        for (let r = 0; r < ROWS; r++) {
+                            for (let c = 0; c < COLS; c++) {
+                                if (gameData.current.bubbles[r][c]) {
+                                    const pos = getGridPosition(r, c);
+                                    if (Math.hypot(active.x - pos.x, active.y - pos.y) < active.radius * 1.7) {
+                                        collided = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (collided) break;
+                        }
+                    }
+                    if (collided) snapToGrid(active);
+                }
+
+                gameData.current.addLayerTimer += dt;
+                if (gameData.current.addLayerTimer >= gameData.current.addLayerInterval) {
+                    addRow();
+                    gameData.current.addLayerTimer = 0;
+                }
+            };
+
+            const snapToGrid = (active) => {
+                const grid = gameData.current.bubbles;
+                let bestR = 0, bestC = 0, minDist = Infinity;
+                for (let r = 0; r < ROWS; r++) {
+                    if (!grid[r]) continue;
+                    for (let c = 0; c < COLS; c++) {
+                        if (!grid[r][c]) {
+                            const pos = getGridPosition(r, c);
+                            const d = Math.hypot(active.x - pos.x, active.y - pos.y);
+                            if (d < minDist) { minDist = d; bestR = r; bestC = c; }
+                        }
+                    }
+                }
+                if (grid[bestR]) {
+                    grid[bestR][bestC] = { color: active.color };
+                    gameData.current.activeBubble = null;
+                    checkMatches(bestR, bestC);
+                    gameData.current.launcherBubble = gameData.current.nextBubble;
+                    gameData.current.nextBubble = createBubble();
+                    if (bestR >= ROWS - 2) setGameState('GAMEOVER');
+                }
+            };
+
+            const checkMatches = (row, col) => {
+                const grid = gameData.current.bubbles;
+                if (!grid[row] || !grid[row][col]) return;
+                const targetColor = grid[row][col].color;
+                const matches = [[row, col]], visited = new Set([`${row},${col}`]), queue = [[row, col]];
+                const getNeighbors = (r, c) => {
+                    const isOdd = (r + gameData.current.gridOffset) % 2 !== 0;
+                    const offsets = isOdd ? [[0, -1], [0, 1], [-1, 0], [-1, 1], [1, 0], [1, 1]] : [[0, -1], [0, 1], [-1, -1], [-1, 0], [1, -1], [1, 0]];
+                    return offsets.map(([dr, dc]) => [r + dr, c + dc]).filter(([nr, nc]) => nr >= 0 && nr < ROWS && nc >= 0 && nc < COLS);
+                };
+                while (queue.length > 0) {
+                    const [currR, currC] = queue.shift();
+                    for (let [nr, nc] of getNeighbors(currR, currC)) {
+                        if (!visited.has(`${nr},${nc}`) && grid[nr][nc] && grid[nr][nc].color === targetColor) {
+                            visited.add(`${nr},${nc}`); matches.push([nr, nc]); queue.push([nr, nc]);
+                        }
+                    }
+                }
+                if (matches.length >= 3) {
+                    matches.forEach(([r, c]) => grid[r][c] = null);
+                    setScore(prev => prev + matches.length * 10);
+                    dropIsolated();
+                }
+            };
+
+            const dropIsolated = () => {
+                const grid = gameData.current.bubbles, connected = new Set(), queue = [];
+                for (let c = 0; c < COLS; c++) if (grid[0] && grid[0][c]) { queue.push([0, c]); connected.add(`0,${c}`); }
+                const getNeighbors = (r, c) => {
+                    const isOdd = (r + gameData.current.gridOffset) % 2 !== 0;
+                    const offsets = isOdd ? [[0, -1], [0, 1], [-1, 0], [-1, 1], [1, 0], [1, 1]] : [[0, -1], [0, 1], [-1, -1], [-1, 0], [1, -1], [1, 0]];
+                    return offsets.map(([dr, dc]) => [r + dr, c + dc]).filter(([nr, nc]) => nr >= 0 && nr < ROWS && nc >= 0 && nc < COLS);
+                };
+                while (queue.length > 0) {
+                    const [currR, currC] = queue.shift();
+                    for (let [nr, nc] of getNeighbors(currR, currC)) {
+                        if (!connected.has(`${nr},${nc}`) && grid[nr] && grid[nr][nc]) { connected.add(`${nr},${nc}`); queue.push([nr, nc]); }
+                    }
+                }
+                for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) if (grid[r] && grid[r][c] && !connected.has(`${r},${c}`)) { grid[r][c] = null; setScore(prev => prev + 20); }
+            };
+
+            const handleMouseMove = (e) => {
+                const canvas = canvasRef.current;
+                if (!canvas) return;
+                const rect = canvas.getBoundingClientRect();
+                mousePos.current = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+            };
+
+            const handleCanvasClick = (e) => {
+                if (gameState !== 'PLAYING' || isPaused || showRules || gameData.current.activeBubble) return;
+                const { x: launcherX, y: launcherY } = gameData.current.launcherPos;
+                const angle = Math.atan2(mousePos.current.y - launcherY, mousePos.current.x - launcherX);
+                if (angle > -0.1 && angle < Math.PI + 0.1) return; 
+                const speed = 2.6;
+                gameData.current.activeBubble = { x: launcherX, y: launcherY, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed, radius: gameData.current.bubbleRadius, color: gameData.current.launcherBubble.color };
+            };
+
+            useEffect(() => {
+                const handleResize = () => {
+                    const wrapper = canvasWrapperRef.current;
+                    const canvas = canvasRef.current;
+                    if (!canvas || !wrapper) return;
+                    
+                    const dpr = window.devicePixelRatio || 1;
+                    const rect = wrapper.getBoundingClientRect();
+                    
+                    canvas.width = rect.width * dpr;
+                    canvas.height = rect.height * dpr;
+                    canvas.style.width = `${rect.width}px`;
+                    canvas.style.height = `${rect.height}px`;
+                    
+                    const ctx = canvas.getContext('2d');
+                    ctx.scale(dpr, dpr);
+                    
+                    const newRadius = rect.width / (COLS * 2 + 1);
+                    gameData.current.bubbleRadius = newRadius > 0 ? newRadius : 0;
+                };
+                
+                window.addEventListener('resize', handleResize);
+                setTimeout(handleResize, 0); 
+                initGrid();
+                return () => window.removeEventListener('resize', handleResize);
+            }, [initGrid]);
+
+            useEffect(() => {
+                let lastTs = 0;
+                const loop = (ts) => {
+                    const dt = ts - (lastTs || ts);
+                    lastTs = ts;
+                    if (!isPaused && !showRules) update(dt);
+                    render();
+                    requestRef.current = requestAnimationFrame(loop);
+                };
+                requestRef.current = requestAnimationFrame(loop);
+                return () => cancelAnimationFrame(requestRef.current);
+            }, [gameState, isPaused, showRules]);
+
+            useEffect(() => {
+                let timer;
+                if (gameState === 'PLAYING' && !isPaused && !showRules) timer = setInterval(() => setTime(t => t + 1), 1000);
+                return () => clearInterval(timer);
+            }, [gameState, isPaused, showRules]);
+
+            useEffect(() => {
+                if (score > (level * WIN_SCORE_PER_LEVEL)) {
+                    setLevel(l => l + 1);
+                    gameData.current.addLayerInterval = Math.max(10000, 25000 - level * 2000);
+                }
+                if (score > highScore) setHighScore(score);
+            }, [score, level, highScore]);
+
+            const formatTime = (s) => `${Math.floor(s / 60)}:${(s % 60).toString().padStart(2, '0')}`;
+
+            const RulesContent = () => (
+                <div className="space-y-3 text-left">
+                    <div className="bg-white/5 p-4 rounded-xl border border-white/10">
+                        <h3 className="text-blue-400 font-bold text-xs flex items-center gap-1.5 mb-1"><MousePointer2 size={12}/> 操作方式</h3>
+                        <p className="text-[11px] text-slate-300 leading-relaxed">點擊畫面任一處，或在螢幕上滑動瞄準，即可控制泡泡龍將泡泡向指定方向發射。</p>
+                    </div>
+                    <div className="bg-white/5 p-4 rounded-xl border border-white/10">
+                        <h3 className="text-green-400 font-bold text-xs flex items-center gap-1.5 mb-1"><Zap size={12}/> 消除機制</h3>
+                        <p className="text-[11px] text-slate-300 leading-relaxed">當發射的泡泡擊中目標，並使 3 個或更多相同顏色的泡泡相連時，這些泡泡將會立即爆裂消除。</p>
+                    </div>
+                    <div className="bg-white/5 p-4 rounded-xl border border-white/10">
+                        <h3 className="text-yellow-400 font-bold text-xs flex items-center gap-1.5 mb-1"><Square size={12}/> 分數計算</h3>
+                        <p className="text-[11px] text-slate-300 leading-relaxed">消除泡泡每顆得 10 分。若消除動作切斷了其他泡泡的支撐點，導致其墜落，每顆墜落泡泡得 20 分。</p>
+                    </div>
+                    <div className="bg-white/5 p-4 rounded-xl border border-white/10">
+                        <h3 className="text-purple-400 font-bold text-xs flex items-center gap-1.5 mb-1"><HelpCircle size={12}/> 過關條件</h3>
+                        <p className="text-[11px] text-slate-300 leading-relaxed">累積滿 500 分即可晉級。關卡越高，上方泡泡向下推進的速度會越快。</p>
+                    </div>
+                    <div className="bg-white/5 p-4 rounded-xl border border-white/10">
+                        <h3 className="text-red-400 font-bold text-xs flex items-center gap-1.5 mb-1"><Square size={12}/> 遊戲結束</h3>
+                        <p className="text-[11px] text-slate-300 leading-relaxed">當泡泡堆疊觸碰到畫面下方的紅色「死亡警戒線」時，任務失敗。</p>
+                    </div>
+                </div>
+            );
+
+            return (
+                <div className="fixed inset-0 bg-[#020617] text-white font-sans select-none overflow-hidden flex flex-col items-center justify-center">
+                    <div 
+                        className="relative w-full h-full flex flex-col bg-slate-950 border-x border-slate-800/50 shadow-2xl"
+                        style={{ maxWidth: 'min(480px, 55vh)' }}
+                    >
+                        <header className="bg-slate-900/95 border-b border-white/5 z-20 shrink-0">
+                            <div className="flex justify-between items-center p-3">
+                                <div className="flex gap-2">
+                                    <div className="flex flex-col items-center px-3 py-1 bg-slate-800 rounded-xl border border-white/5">
+                                        <span className="text-[7px] text-slate-400 font-bold uppercase tracking-widest">Level</span>
+                                        <span className="text-base font-black text-yellow-400">{level}</span>
+                                    </div>
+                                    <div className="flex flex-col items-center px-4 py-1 bg-blue-600 rounded-xl shadow-lg">
+                                        <span className="text-[7px] text-blue-100 font-bold uppercase tracking-widest">Score</span>
+                                        <span className="text-base font-black">{score}</span>
+                                    </div>
+                                </div>
+                                <div className="flex items-center gap-3">
+                                    <div className="flex items-center gap-2 text-slate-400 bg-black/40 px-3 py-1 rounded-full border border-white/5">
+                                        <Clock size={12} className="text-blue-400" />
+                                        <span className="font-mono text-sm font-bold">{formatTime(time)}</span>
+                                    </div>
+                                    <button onClick={handleOpenRules} className="p-1.5 bg-white/5 rounded-full hover:bg-white/10 text-slate-400 hover:text-white transition-colors" title="遊戲說明">
+                                        <HelpCircle size={18} />
+                                    </button>
+                                </div>
+                            </div>
+                            
+                            {gameState === 'PLAYING' && (
+                                <div className="flex justify-center gap-4 pb-2 border-t border-white/5 pt-2">
+                                    <button onClick={() => setIsPaused(!isPaused)} className="flex items-center gap-1 text-[10px] font-bold text-slate-400 hover:text-white transition-colors py-1 px-3 bg-white/5 rounded-full">
+                                        {isPaused ? <Play size={12} fill="currentColor" /> : <Pause size={12} fill="currentColor" />}
+                                        {isPaused ? '繼續遊戲' : '暫停'}
+                                    </button>
+                                    <button onClick={handleEndGame} className="flex items-center gap-1 text-[10px] font-bold text-red-400 hover:text-red-300 transition-colors py-1 px-3 bg-red-900/20 rounded-full">
+                                        <Square size={12} fill="currentColor" /> 結束結算
+                                    </button>
+                                </div>
+                            )}
+                        </header>
+
+                        <div ref={canvasWrapperRef} className="flex-grow relative bg-black w-full overflow-hidden min-h-0">
+                            <canvas ref={canvasRef} onMouseMove={handleMouseMove} onClick={handleCanvasClick} className="block w-full h-full cursor-crosshair touch-none" />
+                            
+                            <div className="absolute top-0 left-0 w-full h-1 bg-white/5 pointer-events-none">
+                                <div className="h-full bg-blue-500 shadow-[0_0_15px_#3b82f6]" style={{ width: `${(gameData.current.addLayerTimer / gameData.current.addLayerInterval) * 100}%` }} />
+                            </div>
+
+                            {isPaused && !showRules && (
+                                <div className="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-30">
+                                    <div className="text-center">
+                                        <div className="w-20 h-20 bg-white/10 rounded-full flex items-center justify-center mx-auto mb-4 animate-pulse">
+                                            <Pause size={40} className="text-white" fill="white" />
+                                        </div>
+                                        <h3 className="text-2xl font-black tracking-widest mb-6">遊戲暫停中</h3>
+                                        <button onClick={() => setIsPaused(false)} className="px-8 py-3 bg-blue-600 rounded-full font-bold shadow-xl active:scale-95 transition-all">
+                                            繼續任務
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
+
+                            {showRules && (
+                                <div className="absolute inset-0 bg-black/95 backdrop-blur-md z-50 flex flex-col p-6 animate-zoom-in">
+                                    <div className="flex justify-between items-center mb-4 shrink-0">
+                                        <h2 className="text-2xl font-black italic tracking-tighter uppercase text-blue-400">遊戲說明</h2>
+                                        <button onClick={() => setShowRules(false)} className="p-2 bg-white/10 rounded-full hover:bg-white/20 transition-colors">
+                                            <X size={20} />
+                                        </button>
+                                    </div>
+                                    <div className="flex-grow overflow-y-auto scrollbar-hide pb-4">
+                                        <RulesContent />
+                                    </div>
+                                    <div className="pt-2 text-center text-xs text-slate-500 shrink-0">
+                                        v{APP_VERSION}
+                                    </div>
+                                </div>
+                            )}
+
+                            {gameState === 'START' && !showRules && (
+                                <div className="absolute inset-0 bg-black/95 backdrop-blur-sm z-30 flex flex-col">
+                                    <div className="flex-grow overflow-y-auto p-6 scrollbar-hide">
+                                        <div className="flex flex-col items-center mb-6 mt-4">
+                                            <div className="w-16 h-16 bg-gradient-to-tr from-blue-600 to-indigo-600 rounded-[1.5rem] flex items-center justify-center mb-4 shadow-2xl">
+                                                <Zap size={32} fill="white" />
+                                            </div>
+                                            <h2 className="text-2xl font-black italic tracking-tighter uppercase text-blue-400">Bubble Pro</h2>
+                                        </div>
+                                        <RulesContent />
+                                        <div className="h-20"></div>
+                                    </div>
+                                    <div className="p-4 bg-gradient-to-t from-black via-black to-transparent shrink-0">
+                                        <button onClick={handleStart} className="w-full py-4 bg-blue-600 hover:bg-blue-500 active:scale-95 transition-all rounded-2xl font-black text-lg shadow-xl shadow-blue-500/20 flex items-center justify-center gap-2">
+                                            <Play size={20} fill="currentColor"/> 開始遊戲
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
+
+                            {gameState === 'GAMEOVER' && !showRules && (
+                                <div className="absolute inset-0 bg-red-950/80 backdrop-blur-md flex items-center justify-center p-6 z-30 animate-zoom-in">
+                                    <div className="w-full bg-slate-900 border border-red-900/30 p-8 rounded-[2.5rem] text-center shadow-2xl">
+                                        <h2 className="text-4xl font-black text-red-500 mb-6 tracking-tighter uppercase">Mission Ended</h2>
+                                        <div className="bg-black/40 p-5 rounded-2xl border border-white/5 mb-8">
+                                            <span className="block text-[10px] text-slate-500 font-bold uppercase mb-2 tracking-widest">Final Score</span>
+                                            <span className="text-5xl font-black text-white">{score}</span>
+                                        </div>
+                                        <button onClick={handleStart} className="w-full py-4 bg-white text-black hover:bg-slate-200 transition-all rounded-2xl font-black text-xl flex items-center justify-center gap-2">
+                                            <RotateCcw size={24} /> 重新挑戰
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+
+                        <footer className="bg-slate-900 border-t border-white/5 flex flex-col items-center py-3 z-40 shrink-0">
+                            <div className="w-full px-6 flex justify-between items-center mb-1">
+                                <div className="flex items-center gap-1.5 text-[8px] text-slate-400 font-bold tracking-widest uppercase">
+                                    <ArrowUp size={10} className="text-blue-500 animate-bounce" />
+                                    <span>向上射擊</span>
+                                </div>
+                                <div className="flex flex-col items-end">
+                                    <span className="text-[7px] text-slate-500 uppercase font-bold">High Score</span>
+                                    <span className="text-xs font-black text-indigo-400">{highScore}</span>
+                                </div>
+                            </div>
+                            
+                            <div className="text-[10px] text-slate-600 font-medium tracking-wide w-full text-center mt-1 flex justify-center items-center gap-2">
+                                <span>© 2026</span>
+                                <a href="https://huobest.com/" target="_blank" rel="noopener noreferrer" className="text-blue-500 hover:text-blue-400 underline decoration-blue-500/30 transition-all font-bold">
+                                    霍家私塾
+                                </a>
+                                <span>. All rights reserved.</span>
+                                <span className="text-slate-700 ml-1">v{APP_VERSION}</span>
+                            </div>
+                        </footer>
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
